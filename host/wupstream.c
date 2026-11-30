@@ -29,6 +29,7 @@ static void nap(void) { struct timespec t = { 0, 1000000 }; nanosleep(&t, 0); }
 
 struct wupstream {
     int sock;
+    int width, height;                                  /* stream resolution (WUPSTREAM_RES or default) */
     struct sockaddr_in pad;
     x264_t *enc;
     x264_picture_t pic;
@@ -147,6 +148,10 @@ wupstream *wupstream_open(const char *ip, int timeout_ms) {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd); timeBeginPeriod(1);
 #endif
     wupstream *w = calloc(1, sizeof *w); if (w) { w->cam_run_out = w->cam_cur = -1; w->cam_ok = 1; if (getenv("WUPSTREAM_CAMDROP")) w->cam_dropn = atoi(getenv("WUPSTREAM_CAMDROP")); }
+    w->width = WUPSTREAM_W; w->height = WUPSTREAM_H;                /* WUPSTREAM_RES="WxH" overrides (even dims, 4:2:0) */
+    { const char *res = getenv("WUPSTREAM_RES");
+      if (res) { int rw = 0, rh = 0;
+          if (sscanf(res, "%dx%d", &rw, &rh) == 2 && rw >= 16 && rw <= 1920 && rh >= 16 && rh <= 1088 && !(rw & 1) && !(rh & 1)) { w->width = rw; w->height = rh; } } }
     w->sock = (int)socket(AF_INET, SOCK_DGRAM, 0);                   /* (its own port: several GamePads, several programs) */
     struct sockaddr_in me = { 0 };
     me.sin_family = AF_INET;
@@ -197,7 +202,7 @@ wupstream *wupstream_open(const char *ip, int timeout_ms) {
     /* constant quality (CRF), capped at 10 Mbps: above that frames get lost over the pad's Wi-Fi and its decoder falls
        behind (measured); a busy frame may borrow 3 frames' worth */
     int kbps = getenv("WUPSTREAM_KBPS") ? atoi(getenv("WUPSTREAM_KBPS")) : 10000;
-    p.i_width = WUPSTREAM_W; p.i_height = WUPSTREAM_H; p.i_csp = X264_CSP_I420; p.i_fps_num = 60; p.i_fps_den = 1;
+    p.i_width = w->width; p.i_height = w->height; p.i_csp = X264_CSP_I420; p.i_fps_num = 60; p.i_fps_den = 1;
     p.rc.i_rc_method = X264_RC_CRF; p.rc.f_rf_constant = getenv("WUPSTREAM_CRF") ? (float)atof(getenv("WUPSTREAM_CRF")) : 18;
     p.rc.i_vbv_max_bitrate = kbps; p.rc.i_vbv_buffer_size = kbps / 60;
     p.i_log_level = getenv("WUPSTREAM_DEBUG") ? X264_LOG_INFO : X264_LOG_ERROR;
@@ -206,8 +211,8 @@ wupstream *wupstream_open(const char *ip, int timeout_ms) {
         for (char *t = strtok(b, ":"); t; t = strtok(NULL, ":")) { char *v = strchr(t, '='); if (v) *v++ = 0; x264_param_parse(&p, t, v ? v : "1"); }
     }
     x264_param_apply_profile(&p, "high");
-    if (!(w->enc = x264_encoder_open(&p)) || x264_picture_alloc(&w->pic, X264_CSP_I420, WUPSTREAM_W, WUPSTREAM_H)) { wupstream_close(w); return 0; }
-    w->slices = malloc(WUPSTREAM_W * WUPSTREAM_H * 2);
+    if (!(w->enc = x264_encoder_open(&p)) || x264_picture_alloc(&w->pic, X264_CSP_I420, w->width, w->height)) { wupstream_close(w); return 0; }
+    w->slices = malloc(w->width * w->height * 2);
     w->keyframe = 1;
     w->drop = getenv("WUPSTREAM_DROP") ? atoi(getenv("WUPSTREAM_DROP")) : 0;
     w->phase = (getenv("WUPSTREAM_PHASE_MS") ? atof(getenv("WUPSTREAM_PHASE_MS")) : 3) / 1000;
@@ -251,8 +256,8 @@ int wupstream_input(wupstream *w, wupstream_input_t *in) {
         if (x & y & 0x8000) { sx += x & 0xfff; sy += y & 0xfff; n++; }
     }
     if (n) {                                                         /* (calibration measured on the pad) */
-        int x = (sx / n - 107) * WUPSTREAM_W / (3980 - 107), y = (3895 - sy / n) * WUPSTREAM_H / (3895 - 155);
-        in->touched = 1; in->tx = x < 0 ? 0 : x >= WUPSTREAM_W ? WUPSTREAM_W - 1 : x; in->ty = y < 0 ? 0 : y >= WUPSTREAM_H ? WUPSTREAM_H - 1 : y;
+        int x = (sx / n - 107) * w->width / (3980 - 107), y = (3895 - sy / n) * w->height / (3895 - 155);
+        in->touched = 1; in->tx = x < 0 ? 0 : x >= w->width ? w->width - 1 : x; in->ty = y < 0 ? 0 : y >= w->height ? w->height - 1 : y;
     }
     return w->gone ? -1 : 0;
 }
@@ -344,8 +349,8 @@ int wupstream_frame(wupstream *w, const void *pixels, int stride, int format) {
     const uint8_t *px = pixels;
     int ri = format == WUPSTREAM_BGRA ? 2 : 0, bi = 2 - ri;
     uint8_t *Y = w->pic.img.plane[0], *U = w->pic.img.plane[1], *V = w->pic.img.plane[2];
-    for (int y = 0; y < WUPSTREAM_H; y++)                                 /* RGB -> I420 (BT.601, limited range) */
-        for (int x = 0; x < WUPSTREAM_W; x++) {
+    for (int y = 0; y < w->height; y++)                                 /* RGB -> I420 (BT.601, limited range) */
+        for (int x = 0; x < w->width; x++) {
             const uint8_t *p = px + y * stride + x * 4;
             int r = p[ri], g = p[1], b = p[bi];
             Y[y * w->pic.img.i_stride[0] + x] = (uint8_t)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
