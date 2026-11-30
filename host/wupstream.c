@@ -45,7 +45,7 @@ struct wupstream {
     int fresh, took, have_pic, quit, started, sent, repeats;
     struct { uint32_t frame; int len, idr; uint8_t *data; } kept[8];   /* the last frames, to send lost packets again */
     int resent, drop, rumble, rumble_sent, mic, light, light_pad;   /* light: the backlight, 1..6 | keep << 7 (in every hello) */
-    double enc_s, behind_until, behind_gap; int late_n;              /* encode time (ewma); frames went out late: throttle the program */
+    double enc_s; int late_n, behind_lvl, behind_skip;                /* encode time (ewma); frames went out late: skip refreshes, adaptively */
     int16_t micbuf[48000]; int mic_w, mic_n;                 /* the last second of the microphone */
     /* the camera: the frame being put together from its parts, then up to CAMQ whole ones waiting to be read */
     #define CAMQ 16
@@ -216,7 +216,6 @@ wupstream *wupstream_open(const char *ip, int timeout_ms) {
     w->slices = malloc(w->width * w->height * 2);
     w->keyframe = 1;
     w->drop = getenv("WUPSTREAM_DROP") ? atoi(getenv("WUPSTREAM_DROP")) : 0;
-    w->behind_gap = getenv("WUPSTREAM_BEHIND_MS") ? atof(getenv("WUPSTREAM_BEHIND_MS")) / 1000.0 : 0.5;
     w->phase = (getenv("WUPSTREAM_PHASE_MS") ? atof(getenv("WUPSTREAM_PHASE_MS")) : 3) / 1000;
     for (int i = 0; i < 4; i++) {                                    /* the sticks at rest (each pad is a little off) */
         int v = (w->report[6 + 2 * i] | w->report[7 + 2 * i] << 8) - 0x800;
@@ -285,6 +284,7 @@ static void send_picture(wupstream *w, int at_once) {
             pthread_mutex_lock(&w->mu);
         }
     }
+    if (!at_once && w->behind_skip > 0) w->behind_skip--;             /* this refresh repeats the last picture */
     w->took = w->fresh;
     double t = now();
     int key = w->keyframe && t - w->last_key > 0.25;                /* (asked for at 200 Hz while one is on its way) */
@@ -316,9 +316,13 @@ static void send_picture(wupstream *w, int at_once) {
     if (w->took) { w->fresh = 0; w->sent++; pthread_cond_broadcast(&w->cv); } else if (!at_once) w->repeats++;   /* (the program goes on) */
     pthread_mutex_unlock(&w->mu);
     while ((t2 = now()) < w->next) if (w->next - t2 > 0.002) nap();
-    if (!at_once && now() - w->next > 0.0008) {                      /* the frame missed its refresh: it will tear on the pad */
-        w->behind_until = now() + w->behind_gap; w->late_n++;
-    }
+    int late = !at_once && now() - w->next > 0.002;                   /* the frame missed its refresh: it will tear on the pad */
+    if (late) {                                                       /* skip refreshes, doubling each time (cap: ~7 fps fresh) */
+        w->late_n++;
+        w->behind_lvl = w->behind_lvl ? w->behind_lvl * 2 : 1;
+        if (w->behind_lvl > 8) w->behind_lvl = 8;
+        w->behind_skip = w->behind_lvl;
+    } else if (!at_once && w->took && w->behind_lvl > 0) w->behind_lvl--;   /* a fresh frame made it: ease back */
     if (w->rumble || w->rumble_sent) { char r[4] = { 'R', (char)w->rumble, 0, 0 }; put(w, r, 4); w->rumble_sent = w->rumble; }   /* (the motor stops 100 ms after the last "on") */
     /* spread over up to 4 ms: the pad's radio talks at 54 Mbit/s */
     double t0 = now(), span = 0.004 * (len + 1399) / 1400 / ((len + 1399) / 1400 + 1);
@@ -373,12 +377,12 @@ int wupstream_frame(wupstream *w, const void *pixels, int stride, int format) {
     return r;
 }
 
-/* nonzero while the encoder is behind: a frame missed its refresh slot recently, so the program should hold
-   back new pictures for a while (the last one goes again, cheap) rather than send torn ones. WUPSTREAM_BEHIND_MS
-   sets the quiet time after each late frame (default 500 ms). */
+/* nonzero while the encoder is behind: frames missed their refresh slots, so the next refreshes repeat the
+   last picture cheaply. How many is adaptive: it doubles on each late frame (cap 8, ~7 fresh fps) and shrinks
+   by one on each fresh frame that makes its slot, so the stream slides smoothly instead of freezing. */
 int wupstream_behind(wupstream *w) {
     pthread_mutex_lock(&w->mu);
-    int b = now() < w->behind_until;
+    int b = w->behind_skip > 0;
     pthread_mutex_unlock(&w->mu);
     return b;
 }
