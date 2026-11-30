@@ -5,15 +5,21 @@
 set -e
 cd "$(dirname "$0")"
 B=../build/host; X=$B/x264; mkdir -p $B
+X264_URL=${WUP_X264_URL:-https://github.com/wozt/x264.git}
+X264_REF=${WUP_X264_REF:-c29184f7fd34ebb0be01df64fd44e4f226fc4e05}   # wozt/x264 wup-baseline
 if [ ! -f $X/libx264.a ]; then
   if [ ! -d $X/.git ]; then
     git init -q $X
-    git -C $X fetch -q --depth 1 https://code.videolan.org/videolan/x264.git b35605ace3ddf7c1a5d67a2eb553f034aef41d55
+    git -C $X fetch -q --depth 1 "$X264_URL" "$X264_REF"
     git -C $X checkout -q FETCH_HEAD
-    git -C $X apply "$PWD/x264-drh-mode.patch"
+    # wozt/x264 branches already carry the DRH patch; a plain videolan
+    # checkout (WUP_X264_URL=...videolan..., WUP_X264_REF=b35605a...) still needs it
+    git -C $X apply --check "$PWD/x264-drh-mode.patch" 2>/dev/null \
+      && git -C $X apply "$PWD/x264-drh-mode.patch" || true
   fi
   ASM=; case "$(uname -m)" in x86*|i?86|amd64) command -v nasm >/dev/null || ASM=--disable-asm;; esac
-  (cd $X && ./configure --enable-static --disable-cli --disable-opencl --bit-depth=8 $ASM >/dev/null && make -j8 libx264.a >/dev/null 2>&1)
+  MCPU=; [ -n "${WUP_X264_MCPU:-}" ] && MCPU="--extra-cflags=-mcpu=$WUP_X264_MCPU -mtune=$WUP_X264_MCPU"
+  (cd $X && ./configure --enable-static --disable-cli --disable-opencl --bit-depth=8 $ASM $MCPU >/dev/null && make -j8 libx264.a >/dev/null 2>&1)
 fi
 CC=${CC:-cc}
 case "$(uname -s)" in MINGW*|MSYS*) LIBS="-lws2_32 -lwinmm -lpthread";; *) LIBS="-lpthread -ldl";; esac
