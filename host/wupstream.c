@@ -45,7 +45,6 @@ struct wupstream {
     int fresh, took, have_pic, quit, started, sent, repeats;
     struct { uint32_t frame; int len, idr; uint8_t *data; } kept[8];   /* the last frames, to send lost packets again */
     int resent, drop, rumble, rumble_sent, mic, light, light_pad;   /* light: the backlight, 1..6 | keep << 7 (in every hello) */
-    double enc_s, behind_until, behind_gap; int late_n;              /* encode time (ewma); frames went out late: throttle the program */
     int16_t micbuf[48000]; int mic_w, mic_n;                 /* the last second of the microphone */
     /* the camera: the frame being put together from its parts, then up to CAMQ whole ones waiting to be read */
     #define CAMQ 16
@@ -216,7 +215,6 @@ wupstream *wupstream_open(const char *ip, int timeout_ms) {
     w->slices = malloc(w->width * w->height * 2);
     w->keyframe = 1;
     w->drop = getenv("WUPSTREAM_DROP") ? atoi(getenv("WUPSTREAM_DROP")) : 0;
-    w->behind_gap = getenv("WUPSTREAM_BEHIND_MS") ? atof(getenv("WUPSTREAM_BEHIND_MS")) / 1000.0 : 0.5;
     w->phase = (getenv("WUPSTREAM_PHASE_MS") ? atof(getenv("WUPSTREAM_PHASE_MS")) : 3) / 1000;
     for (int i = 0; i < 4; i++) {                                    /* the sticks at rest (each pad is a little off) */
         int v = (w->report[6 + 2 * i] | w->report[7 + 2 * i] << 8) - 0x800;
@@ -294,9 +292,7 @@ static void send_picture(wupstream *w, int at_once) {
     if (!dump && getenv("WUPSTREAM_DUMP")) dump = fopen(getenv("WUPSTREAM_DUMP"), "wb");
     x264_nal_t *nal; int nn;
     x264_picture_t out;
-    double e0 = now();
     if (x264_encoder_encode(w->enc, &nal, &nn, &w->pic, &out) < 0) return;
-    { double de = now() - e0; w->enc_s = w->enc_s ? w->enc_s * 0.875 + de * 0.125 : de; }
     int len = 0, idr = 0;
     for (int i = 0; dump && i < nn; i++) fwrite(nal[i].p_payload, 1, nal[i].i_payload, dump);
     for (int i = 0; i < nn; i++) {                                   /* slices: payload only, unescaped */
@@ -316,9 +312,6 @@ static void send_picture(wupstream *w, int at_once) {
     if (w->took) { w->fresh = 0; w->sent++; pthread_cond_broadcast(&w->cv); } else if (!at_once) w->repeats++;   /* (the program goes on) */
     pthread_mutex_unlock(&w->mu);
     while ((t2 = now()) < w->next) if (w->next - t2 > 0.002) nap();
-    if (!at_once && now() - w->next > 0.0008) {                      /* the frame missed its refresh: it will tear on the pad */
-        w->behind_until = now() + w->behind_gap; w->late_n++;
-    }
     if (w->rumble || w->rumble_sent) { char r[4] = { 'R', (char)w->rumble, 0, 0 }; put(w, r, 4); w->rumble_sent = w->rumble; }   /* (the motor stops 100 ms after the last "on") */
     /* spread over up to 4 ms: the pad's radio talks at 54 Mbit/s */
     double t0 = now(), span = 0.004 * (len + 1399) / 1400 / ((len + 1399) / 1400 + 1);
@@ -371,16 +364,6 @@ int wupstream_frame(wupstream *w, const void *pixels, int stride, int format) {
     int r = w->gone ? -1 : 0;
     pthread_mutex_unlock(&w->mu);
     return r;
-}
-
-/* nonzero while the encoder is behind: a frame missed its refresh slot recently, so the program should hold
-   back new pictures for a while (the last one goes again, cheap) rather than send torn ones. WUPSTREAM_BEHIND_MS
-   sets the quiet time after each late frame (default 500 ms). */
-int wupstream_behind(wupstream *w) {
-    pthread_mutex_lock(&w->mu);
-    int b = now() < w->behind_until;
-    pthread_mutex_unlock(&w->mu);
-    return b;
 }
 
 int wupstream_audio(wupstream *w, const int16_t *lr, int frames) {
@@ -475,7 +458,7 @@ void wupstream_close(wupstream *w) {
     }
     if (w->pad.sin_addr.s_addr) for (int i = 0; i < 3; i++) put(w, "Q", 1);
     if (getenv("WUPSTREAM_DEBUG") && w->cam) fprintf(stderr, "wupstream: camera: %d frames not in step (not passed on), %d restarts asked for\n", w->cam_lost, w->cam_restarts);
-    if (getenv("WUPSTREAM_DEBUG")) fprintf(stderr, "wupstream: %u frames, %d refreshes skipped for the pad's decoder, refresh %.3f ms, %d refreshes filled with the last picture again, %d packets sent again, %d frames late (encoder %.2f ms)\n", w->frame, w->skips, w->vper * 1000, w->repeats, w->resent, w->late_n, w->enc_s * 1000);
+    if (getenv("WUPSTREAM_DEBUG")) fprintf(stderr, "wupstream: %u frames, %d refreshes skipped for the pad's decoder, refresh %.3f ms, %d refreshes filled with the last picture again, %d packets sent again\n", w->frame, w->skips, w->vper * 1000, w->repeats, w->resent);
     if (w->enc) { x264_picture_clean(&w->pic); x264_encoder_close(w->enc); }
     for (int i = 0; i < 8; i++) free(w->kept[i].data);
     closesocket(w->sock); free(w->slices); free(w);
