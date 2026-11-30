@@ -18,7 +18,7 @@ if [ ! -f $X/libx264.a ]; then
       && git -C $X apply "$PWD/x264-drh-mode.patch" || true
   fi
   ASM=; case "$(uname -m)" in x86*|i?86|amd64) command -v nasm >/dev/null || ASM=--disable-asm;; esac
-  MCPU=; [ -n "${WUP_X264_MCPU:-}" ] && MCPU="--extra-cflags=-mcpu=$WUP_X264_MCPU -mtune=$WUP_X264_MCPU"
+  MCPU=; [ -n "${WUP_X264_MCPU:-}" ] && MCPU="--extra-cflags=-mcpu=$WUP_X264_MCPU"
   (cd $X && ./configure --enable-static --disable-cli --disable-opencl --bit-depth=8 $ASM $MCPU >/dev/null && make -j8 libx264.a >/dev/null 2>&1)
 fi
 CC=${CC:-cc}
